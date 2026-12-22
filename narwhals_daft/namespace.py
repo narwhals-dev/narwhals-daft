@@ -122,13 +122,7 @@ class DaftNamespace(CompliantNamespace[DaftLazyFrame, DaftExpr]):
 
     def sum_horizontal(self, *exprs: DaftExpr) -> DaftExpr:
         def func(df: DaftLazyFrame, cols: Sequence[Expression]) -> Expression:
-            # `columns_sum` builds a list per row, which is several times slower than
-            # adding the columns. Only use it to find the (promoted) dtype to sum in.
-            dtype = df._native_dtype(F.columns_sum(*cols))
-            zero = lit(0).cast(dtype)
-            return reduce(
-                operator.add, (F.coalesce(col.cast(dtype), zero) for col in cols)
-            )
+            return _sum_columns(cols, df._native_dtype(F.columns_sum(*cols)))
 
         return self._expr._from_elementwise_horizontal_op_frame(func, *exprs)
 
@@ -157,16 +151,19 @@ class DaftNamespace(CompliantNamespace[DaftLazyFrame, DaftExpr]):
         return self._expr._from_elementwise_horizontal_op(func, *exprs)
 
     def mean_horizontal(self, *exprs: DaftExpr) -> DaftExpr:
-        def func(cols: Iterable[Expression]) -> Expression:
-            with warnings.catch_warnings():
-                warnings.filterwarnings(
-                    "ignore",
-                    message=".*`daft\\.list_` is deprecated",
-                    category=DeprecationWarning,
-                )
-                return daft.functions.columns_mean(*cols)
+        def func(df: DaftLazyFrame, cols: Sequence[Expression]) -> Expression:
+            mean = F.columns_mean(*cols)
+            dtype = df._native_dtype(mean)
+            if dtype != _F64:
+                # Adding up decimals can exceed the maximum precision.
+                return mean
+            uint64 = daft.DataType.uint64()
+            count = reduce(operator.add, (col.not_null().cast(uint64) for col in cols))
+            # Null out a zero count, so that the mean of only nulls is null.
+            divisor = F.when(count > lit(0), count)
+            return _sum_columns(cols, dtype) / divisor
 
-        return self._expr._from_elementwise_horizontal_op(func, *exprs)
+        return self._expr._from_elementwise_horizontal_op_frame(func, *exprs)
 
     def len(self) -> DaftExpr:
         def func(_df: DaftLazyFrame) -> list[Expression]:
@@ -342,6 +339,16 @@ class DaftNamespace(CompliantNamespace[DaftLazyFrame, DaftExpr]):
             alias_output_names=combine_alias_output_names(*exprs),
             version=self._version,
         )
+
+
+def _sum_columns(cols: Sequence[Expression], dtype: daft.DataType) -> Expression:
+    """Sum `cols` per row in `dtype`, skipping nulls.
+
+    `columns_sum` and `columns_mean` build a list per row, which is several times slower
+    than adding the columns. We only use them to find the (promoted) `dtype`.
+    """
+    zero = lit(0).cast(dtype)
+    return reduce(operator.add, (F.coalesce(col.cast(dtype), zero) for col in cols))
 
 
 def _tuples_to_lists(value: Any) -> Any:

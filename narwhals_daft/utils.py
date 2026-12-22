@@ -252,7 +252,7 @@ def catch_daft_exception(
     elif "list length did not match" in msg:  # multi-column `explode`
         error = ShapeError
         msg = f"The exploded columns must have matching element counts.\n\n{msg}"
-    elif "TypeError" in msg:
+    elif isinstance(exception, daft.exceptions.DaftTypeError) or "TypeError" in msg:
         error = InvalidOperationError
     elif "ComputeError" in msg:
         error = ComputeError

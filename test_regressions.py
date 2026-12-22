@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
+from io import StringIO
 from typing import TYPE_CHECKING, Any
 
 import daft
 import pytest
-from narwhals.exceptions import ColumnNotFoundError
+from narwhals.exceptions import ColumnNotFoundError, InvalidOperationError
 
 import narwhals as nw
 
@@ -120,6 +122,42 @@ def test_sum_horizontal_dtype(dtype: Any, expected_dtype: Any, value: float) -> 
     result = df.select(x=nw.sum_horizontal("a", "b"))
     assert result.collect_schema()["x"] == expected_dtype
     assert to_dict(result) == {"x": [value * 2, 0, 1]}
+
+
+@pytest.mark.parametrize("dtype", [nw.Int8, nw.UInt64, nw.Float32, nw.Float64])
+def test_mean_horizontal(dtype: Any) -> None:
+    df = frame({"a": [100, None, 1, 3], "b": [100, None, None, 4]})
+    df = df.with_columns(nw.all().cast(dtype))
+    result = df.select(x=nw.mean_horizontal("a", "b"))
+    assert result.collect_schema()["x"] == nw.Float64
+    assert to_dict(result) == {"x": [100.0, None, 1.0, 3.5]}
+
+
+def test_mean_horizontal_decimal() -> None:
+    df = frame({"a": [Decimal("1.5"), None], "b": [Decimal("2.5"), None]})
+    result = df.select(x=nw.mean_horizontal("a", "b"))
+    assert to_dict(result) == {"x": [Decimal(2), None]}
+
+
+@pytest.mark.parametrize("func", [nw.sum_horizontal, nw.mean_horizontal])
+def test_horizontal_non_numeric(func: Any) -> None:
+    with pytest.raises(InvalidOperationError):
+        frame({"a": ["1"], "b": ["2"]}).select(func("a", "b"))
+
+
+def test_len_parquet_reads_only_metadata(tmp_path: Path) -> None:
+    path = tmp_path / "foo.parquet"
+    frame({"a": [1, None, 3], "b": [1, 2, 3]}).sink_parquet(path)
+    df = nw.from_native(daft.read_parquet(str(path)))
+    result = df.select(n=nw.len())
+    plan = StringIO()
+    result.to_native().explain(show_all=True, file=plan)
+    # With a pushed down count, all that's left is summing the counts of each file.
+    optimized = plan.getvalue().split("== Optimized Logical Plan ==")[1]
+    assert "Aggregation: sum(" in optimized
+    assert to_dict(result) == {"n": [3]}
+    assert to_dict(df.select(nw.col("a").count())) == {"a": [2]}
+    assert to_dict(df.filter(nw.col("b") > 1).select(nw.len())) == {"len": [2]}
 
 
 def test_dtype_dependent_expr_on_aggregations() -> None:

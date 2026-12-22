@@ -182,6 +182,14 @@ class DaftLazyFrame(
     def aggregate(self, *exprs: DaftExpr) -> DaftLazyFrame:
         new_columns_map = evaluate_exprs(self, *exprs)
         try:
+            if len(new_columns_map) == 1:
+                # Daft can answer a row count from Parquet metadata, without reading any
+                # data, but not if it's aliased. So, rename afterwards.
+                [(name, expr)] = new_columns_map
+                result = self._native_frame.agg(expr)
+                return self._with_native(
+                    result.select(daft.col(result.column_names[0]).alias(name))
+                )
             return self._with_native(
                 self._native_frame.agg([val.alias(col) for col, val in new_columns_map])
             )
