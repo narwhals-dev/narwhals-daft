@@ -17,7 +17,7 @@ from narwhals.exceptions import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
     from narwhals._utils import Version
     from narwhals.dtypes import DType
@@ -202,6 +202,23 @@ def extend_bool(
     Stolen from https://github.com/pola-rs/polars/blob/b8bfb07a4a37a8d449d6d1841e345817431142df/py-polars/polars/_utils/various.py#L580-L594
     """
     return (value,) * n_match if isinstance(value, bool) else tuple(value)
+
+
+def concat_balanced(
+    op: Callable[[daft.DataFrame, daft.DataFrame], daft.DataFrame],
+    frames: Sequence[daft.DataFrame],
+) -> daft.DataFrame:
+    """Combine `frames` pairwise, preserving order.
+
+    Folding left-to-right gives a plan as deep as the number of frames, and Daft
+    overflows the stack (crashing the process) for a few hundred of them.
+    """
+    while len(frames) > 1:
+        frames = [
+            op(*pair) if len(pair := frames[i : i + 2]) == 2 else pair[0]
+            for i in range(0, len(frames), 2)
+        ]
+    return frames[0]
 
 
 def evaluate_literal(expr: DaftExpr) -> object:

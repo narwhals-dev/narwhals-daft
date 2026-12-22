@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import daft
@@ -31,7 +32,6 @@ from narwhals_daft.utils import (
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping, Sequence
     from io import BytesIO
-    from pathlib import Path
     from types import ModuleType
 
     from narwhals._utils import _LimitedContext
@@ -118,8 +118,11 @@ class DaftLazyFrame(
 
     def _native_dtype(self, expr: Expression) -> daft.DataType:
         """Resolve the dtype of `expr` against this frame's schema without executing it."""
-        name = generate_temporary_column_name(8, self.columns)
-        return self.native.select(expr.alias(name)).schema()[name].dtype
+        # NOTE: `select(expr).schema()` would reject expressions derived from aggregations.
+        try:
+            return expr._to_field(self.native.schema()).dtype
+        except daft.exceptions.DaftCoreException as e:
+            raise catch_daft_exception(e, self) from None
 
     @property
     def columns(self) -> list[str]:
@@ -294,6 +297,9 @@ class DaftLazyFrame(
         if keep == "any" and not order_by:
             # `row_number` needs an ordered window, any row per group will do.
             return self._with_native(self.native.distinct(*subset_))
+        if isinstance(order_by, str):
+            # Narwhals doesn't normalise `order_by` for `LazyFrame.unique`.
+            order_by = [order_by]
         tmp_name = generate_temporary_column_name(8, self.columns, prefix="row_index_")
         window = daft.Window().partition_by(*subset_)
         if order_by and keep == "last":
@@ -455,7 +461,12 @@ class DaftLazyFrame(
         return self._with_native(self.native.explode(*columns))
 
     def sink_parquet(self, file: str | Path | BytesIO) -> None:
-        self.native.write_parquet(str(file))
+        path = str(file)
+        if Path(path).is_dir():
+            # Daft would delete the whole directory in order to replace it.
+            msg = f"Cannot write Parquet file, path is an existing directory: {path}"
+            raise IsADirectoryError(msg)
+        self.native.write_parquet(path, write_mode="overwrite", single_file=True)
 
     gather_every = not_implemented.deprecated(
         "`LazyFrame.gather_every` is deprecated and will be removed in a future version."

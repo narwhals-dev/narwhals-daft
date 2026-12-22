@@ -36,6 +36,8 @@ jobs:
         run: uv pip freeze
       - name: Run pytest
         run: python run_tests.py
+      - name: Run regression tests
+        run: pytest test_regressions.py
 
   typing:
     strategy:

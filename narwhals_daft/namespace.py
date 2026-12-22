@@ -20,6 +20,7 @@ from narwhals_daft.dataframe import DaftLazyFrame
 from narwhals_daft.expr import DaftExpr
 from narwhals_daft.selectors import DaftSelectorNamespace
 from narwhals_daft.utils import (
+    concat_balanced,
     ensure_path_source,
     lit,
     narwhals_to_native_dtype,
@@ -27,7 +28,7 @@ from narwhals_daft.utils import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Sequence
 
     from daft import DataFrame, Expression
     from narwhals._utils import Version
@@ -92,20 +93,18 @@ class DaftNamespace(CompliantNamespace[DaftLazyFrame, DaftExpr]):
         self, items: Iterable[DaftLazyFrame], *, how: ConcatMethod
     ) -> DaftLazyFrame:
         list_items = list(items)
-        native_items = (item._native_frame for item in items)
-        if how == "diagonal":
-            return DaftLazyFrame(
-                reduce(lambda x, y: x.union_all_by_name(y), native_items),
-                version=self._version,
-            )
+        native_items = [item._native_frame for item in list_items]
         first = list_items[0]
+        if how == "diagonal":
+            return first._with_native(
+                concat_balanced(daft.DataFrame.union_all_by_name, native_items)
+            )
         schema = first.schema
         if how == "vertical" and not all(x.schema == schema for x in list_items[1:]):
             msg = "inputs should all have the same schema"
             raise TypeError(msg)
         # `union` drops duplicate rows, `concat` keeps them.
-        res = reduce(lambda x, y: x.concat(y), native_items)
-        return first._with_native(res)
+        return first._with_native(concat_balanced(daft.DataFrame.concat, native_items))
 
     def all_horizontal(self, *exprs: DaftExpr, ignore_nulls: bool) -> DaftExpr:
         def func(cols: Iterable[Expression]) -> Expression:
@@ -122,19 +121,16 @@ class DaftNamespace(CompliantNamespace[DaftLazyFrame, DaftExpr]):
         return self._expr._from_elementwise_horizontal_op(func, *exprs)
 
     def sum_horizontal(self, *exprs: DaftExpr) -> DaftExpr:
-        def func(cols: Iterable[Expression]) -> Expression:
-            with warnings.catch_warnings():
-                warnings.filterwarnings(
-                    "ignore",
-                    message=".*`daft\\.list_` is deprecated",
-                    category=DeprecationWarning,
-                )
-                # `columns_sum` skips nulls, but yields null if every input is null.
-                # The smallest zero type keeps the sum's dtype (e.g. `Float32`).
-                zero = lit(0).cast(daft.DataType.uint8())
-                return F.coalesce(daft.functions.columns_sum(*cols), zero)
+        def func(df: DaftLazyFrame, cols: Sequence[Expression]) -> Expression:
+            # `columns_sum` builds a list per row, which is several times slower than
+            # adding the columns. Only use it to find the (promoted) dtype to sum in.
+            dtype = df._native_dtype(F.columns_sum(*cols))
+            zero = lit(0).cast(dtype)
+            return reduce(
+                operator.add, (F.coalesce(col.cast(dtype), zero) for col in cols)
+            )
 
-        return self._expr._from_elementwise_horizontal_op(func, *exprs)
+        return self._expr._from_elementwise_horizontal_op_frame(func, *exprs)
 
     def max_horizontal(self, *exprs: DaftExpr) -> DaftExpr:
         def func(cols: Iterable[Expression]) -> Expression:
