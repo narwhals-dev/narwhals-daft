@@ -32,6 +32,9 @@ if TYPE_CHECKING:
     from narwhals_daft.dataframe import DaftLazyFrame
     from narwhals_daft.namespace import DaftNamespace
 
+    AggFunction: TypeAlias = Callable[
+        [Expression, Callable[[Expression], Expression]], Expression
+    ]
     WindowFunction: TypeAlias = Callable[
         [DaftLazyFrame, "WindowInputs"], Sequence[Expression]
     ]
@@ -254,14 +257,26 @@ class DaftExpr(CompliantExpr["DaftLazyFrame", "Expression"]):
     def _from_elementwise_horizontal_op(
         cls, func: Callable[[list[Expression]], Expression], *exprs: DaftExpr
     ) -> DaftExpr:
+        return cls._from_elementwise_horizontal_op_frame(
+            lambda _df, cols: func(cols), *exprs
+        )
+
+    @classmethod
+    def _from_elementwise_horizontal_op_frame(
+        cls,
+        func: Callable[[DaftLazyFrame, list[Expression]], Expression],
+        *exprs: DaftExpr,
+    ) -> DaftExpr:
+        """Like `_from_elementwise_horizontal_op`, but `func` also receives the frame."""
+
         def call(df: DaftLazyFrame) -> Sequence[Expression]:
-            return [func([e for expr in exprs for e in expr(df)])]
+            return [func(df, [e for expr in exprs for e in expr(df)])]
 
         def window_function(
             df: DaftLazyFrame, window_inputs: WindowInputs
         ) -> Sequence[Expression]:
             lst = [e for expr in exprs for e in expr.window_function(df, window_inputs)]
-            return [func(lst)]
+            return [func(df, lst)]
 
         context = exprs[0]
         return cls(
@@ -413,6 +428,29 @@ class DaftExpr(CompliantExpr["DaftLazyFrame", "Expression"]):
             version=self._version,
         )
 
+    def _with_composite_agg(self, agg: AggFunction, /) -> DaftExpr:
+        """Create an expression derived from one or more aggregations.
+
+        Daft only accepts a bare aggregation inside `over`, not an expression derived
+        from it. `agg` therefore receives an `over` function next to the native
+        expression, which it must apply to each individual aggregation.
+        """
+
+        def func(expr: Expression) -> Expression:
+            return agg(expr, lambda e: e)
+
+        def window_func(
+            df: DaftLazyFrame, inputs: WindowInputs
+        ) -> Sequence[Expression]:
+            assert not inputs.order_by  # noqa: S101
+
+            def over(expr: Expression) -> Expression:
+                return self._window_expression(expr, inputs.partition_by)
+
+            return [agg(expr, over) for expr in self(df)]
+
+        return self._with_callable(func, window_func)
+
     def _with_alias_output_names(self, func: AliasNames | None, /) -> DaftExpr:
         current_alias_output_names = self._alias_output_names
         alias_output_names = (
@@ -532,31 +570,15 @@ class DaftExpr(CompliantExpr["DaftLazyFrame", "Expression"]):
             version=self._version,
         )
 
-    def _bool_agg(self, func: Literal["bool_and", "bool_or"]) -> DaftExpr:
-        # Daft only accepts a bare aggregation inside `over`, so `coalesce` the
-        # empty-input null outside of it.
-        default = lit(func == "bool_and")
-
-        def f(expr: Expression) -> Expression:
-            return F.coalesce(getattr(expr, func)(), default)
-
-        def window_f(df: DaftLazyFrame, inputs: WindowInputs) -> Sequence[Expression]:
-            assert not inputs.order_by  # noqa: S101
-            return [
-                F.coalesce(
-                    self._window_expression(getattr(expr, func)(), inputs.partition_by),
-                    default,
-                )
-                for expr in self(df)
-            ]
-
-        return self._with_callable(f, window_f)
-
     def all(self) -> DaftExpr:
-        return self._bool_agg("bool_and")
+        return self._with_composite_agg(
+            lambda expr, over: F.coalesce(over(expr.bool_and()), lit(True))
+        )
 
     def any(self) -> DaftExpr:
-        return self._bool_agg("bool_or")
+        return self._with_composite_agg(
+            lambda expr, over: F.coalesce(over(expr.bool_or()), lit(False))
+        )
 
     def cast(self, dtype: DType | type[DType]) -> DaftExpr:
         def func(expr: Expression) -> Expression:
@@ -572,7 +594,7 @@ class DaftExpr(CompliantExpr["DaftLazyFrame", "Expression"]):
         return self._with_callable(func, window_func)
 
     def count(self) -> DaftExpr:
-        return self._with_elementwise(lambda _input: _input.count("valid"))
+        return self._with_callable(lambda _input: _input.count("valid"))
 
     def abs(self) -> DaftExpr:
         return self._with_elementwise(lambda _input: _input.abs())
@@ -599,32 +621,17 @@ class DaftExpr(CompliantExpr["DaftLazyFrame", "Expression"]):
         )
 
     def sum(self) -> DaftExpr:
-        def f(expr: Expression) -> Expression:
-            return F.coalesce(expr.sum(), lit(0))
-
-        def window_f(df: DaftLazyFrame, inputs: WindowInputs) -> Sequence[Expression]:
-            assert not inputs.order_by  # noqa: S101
-            return [
-                F.coalesce(
-                    self._window_expression(expr.sum(), inputs.partition_by), lit(0)
-                )
-                for expr in self(df)
-            ]
-
-        return self._with_callable(f, window_f)
+        return self._with_composite_agg(
+            lambda expr, over: F.coalesce(over(expr.sum()), lit(0))
+        )
 
     def n_unique(self) -> DaftExpr:
-        def window_f(df: DaftLazyFrame, inputs: WindowInputs) -> Sequence[Expression]:
-            assert not inputs.order_by  # noqa: S101
-            return [
-                self._window_expression(expr.count_distinct(), inputs.partition_by)
-                + self._window_expression(expr.is_null().bool_or(), inputs.partition_by)
-                for expr in self(df)
-            ]
-
-        return self._with_callable(
-            lambda _input: _input.count_distinct() + _input.is_null().bool_or(),
-            window_f,
+        # `count_distinct` ignores nulls, Polars counts them as one distinct value.
+        return self._with_composite_agg(
+            lambda expr, over: (
+                over(expr.count_distinct())
+                + (over(expr.count("null")) > lit(0)).cast(DataType.uint64())
+            )
         )
 
     def len(self) -> DaftExpr:
@@ -643,7 +650,7 @@ class DaftExpr(CompliantExpr["DaftLazyFrame", "Expression"]):
         return self._with_callable(lambda _input: _input.min())
 
     def null_count(self) -> DaftExpr:
-        return self._with_callable(lambda _input: _input.is_null().cast("uint32").sum())
+        return self._with_callable(lambda _input: _input.count("null"))
 
     def is_null(self) -> DaftExpr:
         return self._with_elementwise(lambda _input: _input.is_null())
@@ -973,7 +980,8 @@ class DaftExpr(CompliantExpr["DaftLazyFrame", "Expression"]):
                         window(func, **window_kwargs),
                         window(count_expr, **count_window_kwargs),
                     ),
-                    lit(1),
+                    # A plain `1` would promote the `UInt64` rank to `Float64`.
+                    lit(1).cast(DataType.uint64()),
                 )
             elif method == "average":
                 rank_expr = op.add(
@@ -985,7 +993,7 @@ class DaftExpr(CompliantExpr["DaftLazyFrame", "Expression"]):
                 )
             else:
                 rank_expr = window(func, **window_kwargs)
-            return F.when(F.is_null(expr), expr).otherwise(rank_expr)
+            return F.when(~F.is_null(expr), rank_expr)
 
         def _unpartitioned_rank(expr: Expression) -> Expression:
             return _rank(expr, descending=descending)

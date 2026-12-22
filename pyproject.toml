@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "narwhals_daft"
 version = "0.6.0"
-dependencies = ["daft>=0.7.15", "narwhals>=2.10.0"]
+dependencies = ["daft>=0.7.19", "narwhals>=2.21.0"]
 requires-python = ">=3.10"
 
 [project.entry-points.'narwhals.plugins']
@@ -124,6 +124,7 @@ extend-ignore-names = [
 [tool.ruff.lint.per-file-ignores]
 "update_run_tests.py" = ['S603', 'T201']
 "run_tests.py" = ['S603', 'T201']
+"test_regressions.py" = ["S101"]
 "utils/*.py" = ["S603", "S607", "T201"]
 
 [tool.ruff.lint.pydocstyle]
